@@ -96,18 +96,30 @@ class SAE(nn.Module):
         self.fc5 = nn.Linear(128, 256)
         self.fc6 = nn.Linear(256, tracks)
         
+        # Dropout for overfitting
+        self.dropout1 = nn.Dropout(0.2)
+        self.dropout2 = nn.Dropout(0.2)
+        self.dropout3 = nn.Dropout(0.2)
+        self.dropout4 = nn.Dropout(0.2)
+        self.dropout5 = nn.Dropout(0.2)
+        
         # Activation function 
         self.activation = nn.ReLU()
         
     def encoder(self, x):
         x = self.activation(self.fc1(x))
+        x = self.dropout1(x)
         x = self.activation(self.fc2(x))
+        x = self.dropout2(x)
         x = self.activation(self.fc3(x))
+        x = self.dropout3(x)
         return x
     
     def decoder(self, x):
         x = self.activation(self.fc4(x))
+        x = self.dropout4(x)
         x = self.activation(self.fc5(x))
+        x = self.dropout5(x)
         x = self.fc6(x)
         return x
         
@@ -122,6 +134,7 @@ criterion = nn.L1Loss()
 optimizer = optim.Adam(
     sae.parameters(), 
     lr=0.001, 
+    weight_decay=1e-5
 )
 
 
