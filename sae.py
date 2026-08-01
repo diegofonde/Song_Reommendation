@@ -97,11 +97,11 @@ class SAE(nn.Module):
         self.fc6 = nn.Linear(256, tracks)
         
         # Dropout for overfitting
-        self.dropout1 = nn.Dropout(0.2)
-        self.dropout2 = nn.Dropout(0.2)
-        self.dropout3 = nn.Dropout(0.2)
-        self.dropout4 = nn.Dropout(0.2)
-        self.dropout5 = nn.Dropout(0.2)
+        self.dropout1 = nn.Dropout(0.15)
+        self.dropout2 = nn.Dropout(0.15)
+        self.dropout3 = nn.Dropout(0.15)
+        self.dropout4 = nn.Dropout(0.15)
+        self.dropout5 = nn.Dropout(0.15)
         
         # Activation function 
         self.activation = nn.ReLU()
