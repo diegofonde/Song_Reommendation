@@ -20,8 +20,12 @@ import torch.optim as optim
 import torch.utils.data
 
 
-device = torch.device('cpu')
-print(f"Target Device: {device}")
+if torch.cuda.is_available():
+    device = torch.device("cuda")
+    print("Device is cuda")
+else:
+    device = torch.device("cpu")
+    print("Device is cpu")
 
 # Importing Datasets
 test_set = pd.read_parquet(r'C:\Users\dbf98\Desktop\Python_Projects\Song_Recommendation\data\processed\splits\test_set.pkl')
@@ -29,16 +33,13 @@ validation_set = pd.read_parquet(r'C:\Users\dbf98\Desktop\Python_Projects\Song_R
 training_set = pd.read_parquet(r'C:\Users\dbf98\Desktop\Python_Projects\Song_Recommendation\data\processed\splits\cv_training_set.pkl')
 
 # Label encoding user_id and track_id
-user_encoder = le()
 track_encoder = le()
-
-all_user_ids = pd.concat([test_set['user_id'], validation_set['user_id'], training_set['user_id']]).unique()
 all_track_ids = pd.concat([test_set['track_id'], validation_set['track_id'], training_set['track_id']]).unique()
-user_encoder.fit(all_user_ids)
 track_encoder.fit(all_track_ids)
 
 for set in [test_set, validation_set, training_set]:
-    set['user_id'] = user_encoder.transform(set['user_id'])    
+    user_encoder = le()
+    set['user_id'] = user_encoder.fit_transform(set['user_id'])    
     set['track_id'] = track_encoder.transform(set['track_id'])    
 
 max_test_track = test_set['track_id'].max()
@@ -47,15 +48,15 @@ max_train_track = training_set['track_id'].max()
 num_tracks = max(max_test_track, max_validation_track, max_train_track) + 1
 print(num_tracks)
 
-max_test_user = test_set['user_id'].max()
-max_validation_user = validation_set['user_id'].max()
-max_train_user = training_set['user_id'].max()
-num_users = max(max_test_user, max_validation_user, max_train_user) + 1
+num_test = test_set['user_id'].nunique()
+num_validation = validation_set['user_id'].nunique()
+num_train = training_set['user_id'].nunique()
+num_users = num_test + num_validation + num_train
 print(num_users)
 
 test_set.head()
 
-# Properly convertining data into sparse matrix format, ready for SAE input. This is important to optimize memory that all those 0s would usually take up if I use a dictionary/array format
+# Properly converting data into sparse matrix format, ready for SAE input. This is important to optimize memory that all those 0s would usually take up if I use a dictionary/array format
 def convert(data, total_tracks, total_users):
     
     # First step is getting the indices that represents all the users and all of the tracks + the log playcount values
@@ -66,7 +67,7 @@ def convert(data, total_tracks, total_users):
     indices = torch.tensor(np.vstack([user_indices, track_indices]), dtype = torch.long) # Indices has user_indices on top of the stacked torch array representing the user listening to a track, and below it is the track that the user listen to
     values = torch.tensor(log_playcount_values, dtype = torch.float32) # Separate 1D torch array that represents the log playcounts
     
-    sparse_matrix = torch.sparse_coo_tensor(indices, values, size = (num_users, num_tracks)) # Combining it all here to make a sparse matrix, should have O(1)
+    sparse_matrix = torch.sparse_coo_tensor(indices, values, size = (total_users, total_tracks)) # Combining it all here to make a sparse matrix, should have O(1)
     
     return sparse_matrix.coalesce()
     
@@ -96,7 +97,7 @@ class SAE(nn.Module):
         self.fc6 = nn.Linear(256, tracks)
         
         # Activation function 
-        self.activation = nn.Sigmoid()
+        self.activation = nn.ReLU()
         
     def encoder(self, x):
         x = self.activation(self.fc1(x))
@@ -115,7 +116,7 @@ class SAE(nn.Module):
         x = self.decoder(x)
         return x
         
-sae = SAE(num_tracks)
+sae = SAE(num_tracks).to(device)
 
 criterion = nn.L1Loss()
 optimizer = optim.Adam(
@@ -127,7 +128,7 @@ optimizer = optim.Adam(
 def get_batch(sparse_tensor, start_user, end_user): # Helper function to slice the data by batch
     indices = torch.arange(start_user, end_user, dtype = torch.long)
     sub_sparse = torch.index_select(sparse_tensor, 0, indices)
-    return sub_sparse.to_dense()
+    return sub_sparse.to_dense().to(device) # moves batch of data from cpu to gpu for model training
     
 def validation(model, criterion, val_sparse, batch_size, num_users): # Helper function to run validations during training
 
@@ -141,7 +142,7 @@ def validation(model, criterion, val_sparse, batch_size, num_users): # Helper fu
             
             end_user = min(user + batch_size, num_users)
             
-            inputs = get_batch(training_set_converted, user, min(user + batch_size, num_users))
+            inputs = get_batch(val_sparse, user, end_user)
             
             if torch.sum(inputs) == 0: # If the specific split does not has any listening history for the user then it is passed
                 continue
@@ -150,7 +151,7 @@ def validation(model, criterion, val_sparse, batch_size, num_users): # Helper fu
             
             if non_zero_mask.any():
                 
-                output = sae(inputs)
+                output = model(inputs)
                 loss = criterion(output[non_zero_mask], inputs[non_zero_mask])
                 val_loss += loss.item()
                 s += 1.0
@@ -168,9 +169,9 @@ for epoch in range(0, nb_epoch):
     train_loss = 0
     s = 0.
         
-    for user in range(0, num_users, batch_size):
+    for user in range(0, num_train, batch_size):
         
-        end_user = min(user + batch_size, num_users) # gets the indice of the last user within the batch
+        end_user = min(user + batch_size, num_train) # gets the indice of the last user within the batch
         
         inputs = get_batch(training_set_converted, user, end_user) # Gets the vectorized listening history of the user and formats data to [1, num_tracks]
         
@@ -189,7 +190,7 @@ for epoch in range(0, nb_epoch):
             train_loss += loss.item()
             s += 1.0
             
-    val_loss = validation(sae, criterion, validation_set_converted, batch_size, num_users)
+    val_loss = validation(sae, criterion, validation_set_converted, batch_size, num_validation)
     
     print(f"Epoch {epoch + 1}/{nb_epoch} | Train Loss: {train_loss / max(s, 1.0):.6f} | Val Loss: {val_loss:.6f}")
             
