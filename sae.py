@@ -87,39 +87,34 @@ class SAE(nn.Module):
     def __init__(self, tracks):
         super(SAE, self).__init__()
         # Encoder Layer
-        self.fc1 = nn.Linear(tracks, 256)
-        self.fc2 = nn.Linear(256, 128)
-        self.fc3 = nn.Linear(128, 64)
+        self.fc1 = nn.Linear(tracks, 1024)
+        self.fc2 = nn.Linear(1024, 512)
+        self.fc3 = nn.Linear(512, 256)
         
         # Decoder Layer
-        self.fc4 = nn.Linear(64, 128)
-        self.fc5 = nn.Linear(128, 256)
-        self.fc6 = nn.Linear(256, tracks)
+        self.fc4 = nn.Linear(256, 512)
+        self.fc5 = nn.Linear(512, 1024)
+        self.fc6 = nn.Linear(1024, tracks)
         
         # Dropout for overfitting
-        self.dropout1 = nn.Dropout(0.15)
-        self.dropout2 = nn.Dropout(0.15)
-        self.dropout3 = nn.Dropout(0.15)
-        self.dropout4 = nn.Dropout(0.15)
-        self.dropout5 = nn.Dropout(0.15)
+        self.dropout = nn.Dropout(0.05)
         
         # Activation function 
         self.activation = nn.ReLU()
         
     def encoder(self, x):
         x = self.activation(self.fc1(x))
-        x = self.dropout1(x)
+        x = self.dropout(x)
         x = self.activation(self.fc2(x))
-        x = self.dropout2(x)
+        x = self.dropout(x)
         x = self.activation(self.fc3(x))
-        x = self.dropout3(x)
         return x
     
     def decoder(self, x):
         x = self.activation(self.fc4(x))
-        x = self.dropout4(x)
+        x = self.dropout(x)
         x = self.activation(self.fc5(x))
-        x = self.dropout5(x)
+        x = self.dropout(x)
         x = self.fc6(x)
         return x
         
@@ -176,6 +171,8 @@ def validation(model, criterion, val_sparse, batch_size, num_users): # Helper fu
 
 nb_epoch = 50
 batch_size = 1024
+patience = 5
+patience_counter = 0
 
 # Training SAE
 for epoch in range(0, nb_epoch):
@@ -206,7 +203,91 @@ for epoch in range(0, nb_epoch):
     val_loss = validation(sae, criterion, validation_set_converted, batch_size, num_validation)
     
     print(f"Epoch {epoch + 1}/{nb_epoch} | Train Loss: {train_loss / max(s, 1.0):.6f} | Val Loss: {val_loss:.6f}")
+    
+
+# Calculating FVE
+def compute_fve(model, val_sparse, batch_size, num_users, log_min, log_max):
+    model.eval()
+    
+    buckets = {
+        "Light (1-5 plays)": (1, 5),
+        "Moderate (6-20 plays)": (6, 20),
+        "Heavy (21-100 plays)": (21, 100),
+        "Extreme (100+ plays)": (101, float('inf'))
+    }
+    
+    bucket_targets = {k: [] for k in buckets}
+    bucket_preds = {k: [] for k in buckets}     
+    
+    with torch.no_grad():
+        for user in range(0, num_users, batch_size):
+            end_user = min(user + batch_size, num_users)
+            inputs = get_batch(val_sparse, user, end_user)
             
+            if torch.sum(inputs) == 0:
+                continue
+                
+            non_zero_mask = inputs > 0
+            
+            if non_zero_mask.any():
+                output = model(inputs)
+                
+                # 1. Reverse Min-Max scaling back to log1p space
+                target_log = inputs[non_zero_mask].cpu().numpy() * (log_max - log_min) + log_min
+                pred_log = output[non_zero_mask].cpu().numpy() * (log_max - log_min) + log_min
+                
+                # 2. Reverse log1p back to raw playcounts (e^x - 1)
+                real_targets = np.expm1(target_log)
+                real_preds = np.expm1(pred_log)
+                
+                # 3. Sort into raw playcount buckets
+                for name, (low, high) in buckets.items():
+                    mask = (real_targets >= low) & (real_targets <= high)
+                    if np.any(mask):
+                        bucket_targets[name].extend(real_targets[mask])
+                        bucket_preds[name].extend(real_preds[mask])
+    
+    print("\n--- Stratified Bucket Performance (Raw Plays) ---")
+    for name in buckets:
+        t = np.array(bucket_targets[name])
+        p = np.array(bucket_preds[name])
+        
+        if len(t) == 0:
+            print(f"{name:22s} | No samples")
+            continue
+            
+        mae = np.mean(np.abs(t - p))
+        ss_res = np.sum((t - p) ** 2)
+        ss_tot = np.sum((t - np.mean(t)) ** 2)
+        fve = 1.0 - (ss_res / ss_tot) if ss_tot > 0 else 0.0
+        
+        print(f"{name:22s} | Count: {len(t):6d} | MAE: {mae:6.2f} plays | FVE: {fve * 100:6.2f}%")
+        
+    # --- MAKE SURE THESE LINES ARE NOT INDENTED INSIDE A LOOP ---
+    all_t = np.concatenate([np.array(v) for v in bucket_targets.values() if len(v) > 0])
+    all_p = np.concatenate([np.array(v) for v in bucket_preds.values() if len(v) > 0])
+    
+    ss_res_global = np.sum((all_t - all_p) ** 2)
+    ss_tot_global = np.sum((all_t - np.mean(all_t)) ** 2)
+    
+    global_fve = 1.0 - (ss_res_global / ss_tot_global) if ss_tot_global > 0 else 0.0
+    
+    return global_fve
+
+# Extract scale constant from the training set
+log_max_val = training_set_converted._values().max().item()
+
+# Compute FVE on the validation set
+val_fve = compute_fve(
+    model=sae, 
+    val_sparse=validation_set_converted, 
+    batch_size=batch_size, 
+    num_users=num_validation,
+    log_min=0.0,
+    log_max=log_max_val
+)
+
+print(f"\nOverall Unscaled Validation FVE: {val_fve * 100:.2f}%")
         
         
     
